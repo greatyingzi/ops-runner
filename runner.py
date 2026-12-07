@@ -118,7 +118,7 @@ def run_repo_task(repo, task, st):
     if ONLY and ONLY not in (key, repo): return
     every = float(task.get("every_minutes", 1440))
     last = float(st["tasks"].get(key, 0))
-    if not FORCE and time.time() - last < every * 3600:
+    if not FORCE and time.time() - last < every * 60:
         return
     if task.get("force_only") and not FORCE:
         return  # deploy 类任务只接受事件显式触发
