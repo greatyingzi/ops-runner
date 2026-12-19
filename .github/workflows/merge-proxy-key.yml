@@ -1,8 +1,8 @@
 name: merge proxy site key
 
-# One-off helper for adding a new site deploy key to PROXY_KEYS_JSON without
-# overwriting existing sites. Set a repository secret PROXY_NEW_KEY (private
-# deploy key), run this workflow with the site key, then delete PROXY_NEW_KEY.
+# Helper for adding/replacing a site deploy key in PROXY_KEYS_JSON without
+# overwriting other sites. Set a repository secret PROXY_NEW_KEY (raw private
+# deploy key or its base64), run this workflow, then delete PROXY_NEW_KEY.
 
 on:
   workflow_dispatch:
@@ -11,6 +11,11 @@ on:
         description: "site key to add to PROXY_KEYS_JSON"
         required: true
         type: string
+      replace:
+        description: "replace an existing site key"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,23 +30,34 @@ jobs:
       - name: Merge key into PROXY_KEYS_JSON
         env:
           SITE: ${{ inputs.site }}
+          REPLACE: ${{ inputs.replace }}
           PROXY_KEYS_JSON: ${{ secrets.PROXY_KEYS_JSON }}
           PROXY_NEW_KEY: ${{ secrets.PROXY_NEW_KEY }}
           OPS_ADMIN_TOKEN: ${{ secrets.OPS_ADMIN_TOKEN }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, sys, urllib.request
+          import base64, json, os, subprocess, sys, tempfile, urllib.request
           site = os.environ.get("SITE", "").strip()
           if not site:
               sys.exit("missing site")
-          key = os.environ.get("PROXY_NEW_KEY", "").strip()
-          if not key:
+          raw = os.environ.get("PROXY_NEW_KEY", "").strip()
+          if not raw:
               sys.exit("missing PROXY_NEW_KEY secret")
+          if not raw.startswith("-----BEGIN"):
+              raw = base64.b64decode(raw).decode()
+          raw = raw.strip() + "\n"
+          fd, path = tempfile.mkstemp(prefix="proxy-key-")
+          os.write(fd, raw.encode()); os.close(fd); os.chmod(path, 0o600)
+          r = subprocess.run(["ssh-keygen", "-y", "-f", path], capture_output=True, text=True)
+          os.unlink(path)
+          if r.returncode != 0:
+              sys.exit("key validation failed: " + (r.stderr or "").strip()[:200])
+          print("key validation ok")
           current = json.loads(os.environ.get("PROXY_KEYS_JSON") or "{}")
-          if site in current:
-              print("site already present; refusing to overwrite")
-              sys.exit(1)
-          current[site] = key
+          replace = os.environ.get("REPLACE", "").strip().lower() == "true"
+          if site in current and not replace:
+              sys.exit("site already present; pass replace=true to overwrite")
+          current[site] = raw
           tok = os.environ.get("OPS_ADMIN_TOKEN", "").strip()
           if not tok:
               sys.exit("missing OPS_ADMIN_TOKEN")
@@ -53,9 +69,9 @@ jobs:
                   "Content-Type": "application/json",
                   "User-Agent": "ops-runner-merge-proxy-key",
               }, method=method)
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  raw = r.read()
-                  return r.getcode(), json.loads(raw) if raw else None
+              with urllib.request.urlopen(req, timeout=30) as rr:
+                  raw = rr.read()
+                  return rr.getcode(), json.loads(raw) if raw else None
           import nacl.public
           _, pk = api("https://api.github.com/repos/greatyingzi/ops-runner/actions/secrets/public-key")
           pub = nacl.public.PublicKey(base64.b64decode(pk["key"]))
