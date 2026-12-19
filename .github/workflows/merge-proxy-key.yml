@@ -1,0 +1,66 @@
+name: merge proxy site key
+
+# One-off helper for adding a new site deploy key to PROXY_KEYS_JSON without
+# overwriting existing sites. Set a repository secret PROXY_NEW_KEY (private
+# deploy key), run this workflow with the site key, then delete PROXY_NEW_KEY.
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: "site key to add to PROXY_KEYS_JSON"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q pynacl
+      - name: Merge key into PROXY_KEYS_JSON
+        env:
+          SITE: ${{ inputs.site }}
+          PROXY_KEYS_JSON: ${{ secrets.PROXY_KEYS_JSON }}
+          PROXY_NEW_KEY: ${{ secrets.PROXY_NEW_KEY }}
+          OPS_ADMIN_TOKEN: ${{ secrets.OPS_ADMIN_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, sys, urllib.request
+          site = os.environ.get("SITE", "").strip()
+          if not site:
+              sys.exit("missing site")
+          key = os.environ.get("PROXY_NEW_KEY", "").strip()
+          if not key:
+              sys.exit("missing PROXY_NEW_KEY secret")
+          current = json.loads(os.environ.get("PROXY_KEYS_JSON") or "{}")
+          if site in current:
+              print("site already present; refusing to overwrite")
+              sys.exit(1)
+          current[site] = key
+          tok = os.environ.get("OPS_ADMIN_TOKEN", "").strip()
+          if not tok:
+              sys.exit("missing OPS_ADMIN_TOKEN")
+          def api(url, method="GET", body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, headers={
+                  "Authorization": "token " + tok,
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "ops-runner-merge-proxy-key",
+              }, method=method)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read()
+                  return r.getcode(), json.loads(raw) if raw else None
+          import nacl.public
+          _, pk = api("https://api.github.com/repos/greatyingzi/ops-runner/actions/secrets/public-key")
+          pub = nacl.public.PublicKey(base64.b64decode(pk["key"]))
+          enc = base64.b64encode(nacl.public.SealedBox(pub).encrypt(json.dumps(current).encode())).decode()
+          _, _ = api("https://api.github.com/repos/greatyingzi/ops-runner/actions/secrets/PROXY_KEYS_JSON", "PUT",
+                     {"encrypted_value": enc, "key_id": pk["key_id"]})
+          print("updated PROXY_KEYS_JSON; sites:", ", ".join(sorted(current.keys())))
+          PY
