@@ -420,3 +420,50 @@ jobs:
           for f in dist/windows/DepthSnap-0.1.0-alpha-win-x64.zip dist/windows/DepthSnap-0.1.0-alpha-win-x64-setup.exe; do
             npx --yes wrangler@4.152.0 r2 object put "depthsnap-downloads/desktop/latest/$(basename "$f")" --file "$f" --remote
           done
+
+  desktop-publish-manifest:
+    needs: [desktop-linux, desktop-windows]
+    if: ${{ (github.event.client_payload.site || github.event.inputs.site) == 'desktop-app' && ((github.event.client_payload.env || github.event.inputs.env || 'preview') == 'prod') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux/Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: DepthSnap-linux-x64
+          path: artifacts/linux
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: DepthSnap-win-x64
+          path: artifacts/windows
+      - name: Refresh latest.json metadata from artifacts
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 30 -o latest.json https://dl.depthsnap.com/latest.json
+          python3 - <<'PY'
+          import json, hashlib, os, glob, datetime
+          m = json.load(open('latest.json'))
+          files = {}
+          for pat in ['artifacts/linux/**/DepthSnap-0.1.0-alpha-linux-x64.*', 'artifacts/windows/**/DepthSnap-0.1.0-alpha-win-x64*']:
+              for f in glob.glob(pat, recursive=True):
+                  files[os.path.basename(f)] = f
+          changed = 0
+          for pk, pl in m.get('platforms', {}).items():
+              for ent in pl.get('files', []):
+                  b = ent.get('name', '')
+                  if b in files:
+                      data = open(files[b], 'rb').read()
+                      ent['size'] = len(data)
+                      ent['sha256'] = hashlib.sha256(data).hexdigest()
+                      ent['url'] = 'https://dl.depthsnap.com/desktop/latest/' + b
+                      changed += 1
+          m['updated'] = datetime.date.today().isoformat()
+          json.dump(m, open('latest.json', 'w'), ensure_ascii=False, indent=2)
+          print('manifest refreshed for', changed, 'desktop files')
+          PY
+          npx --yes wrangler@4.152.0 r2 object put depthsnap-downloads/latest.json --file latest.json --content-type application/json --cache-control "public, max-age=300" --remote
+          npx --yes wrangler@4.152.0 r2 object put depthsnap-downloads/desktop/latest/latest.json --file latest.json --content-type application/json --cache-control "public, max-age=300" --remote
