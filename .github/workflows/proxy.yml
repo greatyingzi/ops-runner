@@ -298,6 +298,17 @@ jobs:
             out-linux/
             out-appimage/
           if-no-files-found: error
+      - name: Publish Linux packages to R2 latest
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          for f in dist/linux/DepthSnap-0.1.0-alpha-linux-x64.AppImage dist/linux/DepthSnap-0.1.0-alpha-linux-x64.deb dist/linux/DepthSnap-0.1.0-alpha-linux-x64.tar.gz; do
+            npx --yes wrangler@4.152.0 r2 object put "depthsnap-downloads/desktop/latest/$(basename "$f")" --file "$f" --remote
+          done
 
 
   desktop-windows:
@@ -398,3 +409,14 @@ jobs:
             dist/windows/DepthSnap-0.1.0-alpha-win-x64-setup.exe
             out-windows/
           if-no-files-found: error
+      - name: Publish Windows packages to R2 latest
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          for f in dist/windows/DepthSnap-0.1.0-alpha-win-x64.zip dist/windows/DepthSnap-0.1.0-alpha-win-x64-setup.exe; do
+            npx --yes wrangler@4.152.0 r2 object put "depthsnap-downloads/desktop/latest/$(basename "$f")" --file "$f" --remote
+          done
