@@ -16,6 +16,7 @@ permissions:
   contents: read
 jobs:
   deploy:
+    if: ${{ (github.event.client_payload.site || github.event.inputs.site) != 'desktop-app' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -94,3 +95,306 @@ jobs:
             code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 25 "$SITE_BASE")
             echo "$SITE_BASE -> $code"; [ "$code" = "200" ] && exit 0; sleep 15
           done; exit 1
+
+  desktop-linux:
+    if: ${{ (github.event.client_payload.site || github.event.inputs.site) == 'desktop-app' }}
+    env:
+      ENV_NAME: ${{ github.event.client_payload.env || github.event.inputs.env || 'preview' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.DESKTOP_REPO }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Preview checks
+        if: env.ENV_NAME != 'prod'
+        run: cargo fmt --all -- --check && cargo test --color never
+      - name: Install packaging and headless-GUI dependencies
+        if: env.ENV_NAME == 'prod'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libwayland-client0 libwayland-cursor0 libwayland-egl1 libvulkan1 libegl1 libgl1 dpkg-dev squashfs-tools
+      - name: Build release GUI and CLI
+        if: env.ENV_NAME == 'prod'
+        run: cargo build --release --bin depthsnap-desktop --example real_convert --color never
+      - name: Download ONNX Runtime and static ffmpeg/ffprobe
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage/ort stage/bin
+          curl -fsSL --retry 3 --max-time 300 -o stage/ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
+          tar -xzf stage/ort.tgz -C stage/ort
+          curl -fsSL --retry 3 --max-time 300 -o stage/ffmpeg.gz https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz
+          gzip -dc stage/ffmpeg.gz > stage/bin/ffmpeg
+          curl -fsSL --retry 3 --max-time 300 -o stage/ffprobe.gz https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-linux-x64.gz
+          gzip -dc stage/ffprobe.gz > stage/bin/ffprobe
+          chmod +x stage/bin/ffmpeg stage/bin/ffprobe
+          ls -lh stage/bin stage/ort/*/lib/libonnxruntime.so*
+      - name: Stage self-contained Linux app with bundled shared libraries
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/linux/DepthSnap
+          rm -rf dist/linux
+          mkdir -p "$APP/models" "$APP/lib"
+          cp target/release/depthsnap-desktop "$APP/DepthSnap"
+          cp target/release/examples/real_convert "$APP/real_convert"
+          ORT="$(find stage/ort -name 'libonnxruntime.so.1' | head -1)"
+          cp "$ORT" "$APP/libonnxruntime.so.1"
+          ln -sf libonnxruntime.so.1 "$APP/libonnxruntime.so"
+          cp stage/bin/ffmpeg "$APP/ffmpeg"
+          cp stage/bin/ffprobe "$APP/ffprobe"
+          cp assets/depth_640x352.onnx "$APP/models/depth_640x352.onnx"
+          chmod +x "$APP/DepthSnap" "$APP/real_convert" "$APP/ffmpeg" "$APP/ffprobe"
+          # xkbcommon-dl loads libxkbcommon-x11 at runtime (dlopen), so ldd alone misses it.
+          for extra in libxkbcommon-x11.so.0 libxkbcommon.so.0; do
+            p=$(ldconfig -p | awk -v n="$extra" '$1==n {print $NF; exit}')
+            if [ -n "$p" ] && [ -f "$p" ]; then cp -L "$p" "$APP/lib/"; fi
+          done
+          LIBS="$( (ldd "$APP/DepthSnap" || true; ldd "$APP/real_convert" || true; ldd "$APP/libonnxruntime.so.1" || true) | awk '/=> \// {print $3}' | sort -u )"
+          for l in $LIBS; do
+            base=$(basename "$l")
+            case "$base" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*|libresolv.so.*|libstdc++.so.*|libgcc_s.so.*) ;; *) cp -L "$l" "$APP/lib/" || true ;; esac
+          done
+          for pass in 1 2; do
+            if [ -d "$APP/lib" ]; then
+              for l in "$APP"/lib/*; do
+                [ -f "$l" ] || continue
+                ldd "$l" 2>/dev/null | awk '/=> \// {print $3}'
+              done | sort -u | while read -r dep; do
+                [ -f "$dep" ] || continue
+                base=$(basename "$dep")
+                case "$base" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*|libresolv.so.*|libstdc++.so.*|libgcc_s.so.*) ;; *) cp -n -L "$dep" "$APP/lib/" 2>/dev/null || true ;; esac
+              done
+            fi
+          done
+          cat > "$APP/run_depthsnap.sh" <<'EOT'
+          #!/bin/sh
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$HERE/lib:$LD_LIBRARY_PATH"
+          exec "$HERE/DepthSnap" "$@"
+          EOT
+          chmod +x "$APP/run_depthsnap.sh"
+          echo "BUNDLED_LIBS=$(find "$APP/lib" -type f | wc -l)"
+          du -sh "$APP"
+          tar -C dist/linux -czf dist/linux/DepthSnap-0.1.0-alpha-linux-x64.tar.gz DepthSnap
+          DEBROOT=dist/linux/debroot
+          mkdir -p "$DEBROOT/DEBIAN" "$DEBROOT/opt" "$DEBROOT/usr/bin" "$DEBROOT/usr/share/applications"
+          cp -a "$APP" "$DEBROOT/opt/depthsnap"
+          cat > "$DEBROOT/DEBIAN/control" <<'EOT'
+          Package: depthsnap
+          Version: 0.1.0~alpha
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libstdc++6, libgcc-s1
+          Maintainer: DepthSnap <support@depthsnap.com>
+          Description: DepthSnap local 2D to 3D desktop converter
+           Bundles DepthSnap, ONNX Runtime, FFmpeg/ffprobe and the depth model.
+          EOT
+          cat > "$DEBROOT/usr/bin/depthsnap" <<'EOT'
+          #!/bin/sh
+          exec /opt/depthsnap/run_depthsnap.sh "$@"
+          EOT
+          chmod +x "$DEBROOT/usr/bin/depthsnap"
+          cat > "$DEBROOT/usr/share/applications/depthsnap.desktop" <<'EOT'
+          [Desktop Entry]
+          Type=Application
+          Name=DepthSnap
+          Comment=Local 2D to 3D conversion
+          Exec=/opt/depthsnap/run_depthsnap.sh
+          Terminal=false
+          Categories=AudioVideo;Video;
+          EOT
+          dpkg-deb --build "$DEBROOT" dist/linux/DepthSnap-0.1.0-alpha-linux-x64.deb
+      - name: Offline packaged CLI + GUI smoke test
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$PWD/dist/linux/DepthSnap"
+          mkdir -p out-linux
+          rm -rf /tmp/dnsp-pkg-data
+          env -i HOME="$HOME" PATH=/usr/bin:/bin DEPTHSNAP_DATA_DIR=/tmp/dnsp-pkg-data DEPTHSNAP_CURL=/nonexistent LD_LIBRARY_PATH="$APP/lib" "$APP/real_convert" fixtures/sample-photo.png out-linux/photo_SBS.png sbs 720 3 photo > out-linux/photo.log 2>&1
+          env -i HOME="$HOME" PATH=/usr/bin:/bin DEPTHSNAP_DATA_DIR=/tmp/dnsp-pkg-data DEPTHSNAP_CURL=/nonexistent LD_LIBRARY_PATH="$APP/lib" "$APP/real_convert" fixtures/sample-av-1s.mp4 out-linux/video_SBS.mp4 sbs 540 3 > out-linux/video.log 2>&1
+          grep -h '^DONE' out-linux/photo.log out-linux/video.log
+          env -i HOME="$HOME" PATH=/usr/bin:/bin DEPTHSNAP_GPU_DIBR_FORCE=1 DEPTHSNAP_DATA_DIR=/tmp/dnsp-pkg-data DEPTHSNAP_CURL=/nonexistent LD_LIBRARY_PATH="$APP/lib" "$APP/real_convert" fixtures/sample-photo.png out-linux/photo_gpu.png sbs 720 3 photo > out-linux/photo-gpu.log 2>&1
+          grep -h '^DONE' out-linux/photo-gpu.log
+          if grep -q 'dibr=DIBR GPU' out-linux/photo-gpu.log; then echo GPU_DIBR_SOFTWARE_VULKAN_OK; else echo GPU_DIBR_NOT_SELECTED; tail -8 out-linux/photo-gpu.log; fi
+          if [ -e /tmp/dnsp-pkg-data ]; then echo 'APP_DATA_CREATED'; find /tmp/dnsp-pkg-data -maxdepth 2 -ls; else echo 'NO_APP_DATA_DOWNLOADS'; fi
+          "$APP/ffprobe" -v error -show_entries stream=codec_type,codec_name,width,height -of compact out-linux/video_SBS.mp4 | tee out-linux/ffprobe.log
+          rm -rf /tmp/dnsp-linux-ui-data
+          set +e
+          timeout 40 xvfb-run -a -s "-screen 0 1320x860x24" env DEPTHSNAP_QA_SCREEN=home DEPTHSNAP_QA_TO="$PWD/out-linux/ui-home.png" DEPTHSNAP_QA_DELAY_MS=3000 DEPTHSNAP_DATA_DIR=/tmp/dnsp-linux-ui-data DEPTHSNAP_CURL=/nonexistent "$APP/run_depthsnap.sh" > out-linux/ui.log 2>&1
+          echo "GUI_SMOKE_EXIT=$?"
+          tail -8 out-linux/ui.log || true
+          ls -lh out-linux/ui-home.png 2>/dev/null || echo 'NO_GUI_SCREENSHOT'
+          rm -f out-linux/ui-photo.png
+          timeout 40 xvfb-run -a -s "-screen 0 1320x860x24" env DEPTHSNAP_QA_TO="$PWD/out-linux/ui-photo.png" DEPTHSNAP_QA_DELAY_MS=12000 DEPTHSNAP_QA_AUTOSTART=photo DEPTHSNAP_QA_INPUT="$PWD/fixtures/sample-photo.png" DEPTHSNAP_DATA_DIR=/tmp/dnsp-linux-ui-photo-data DEPTHSNAP_CURL=/nonexistent "$APP/run_depthsnap.sh" > out-linux/ui-photo.log 2>&1
+          echo "GUI_PHOTO_EXIT=$?"
+          tail -8 out-linux/ui-photo.log || true
+          ls -lh out-linux/ui-photo.png 2>/dev/null || echo 'NO_GUI_PHOTO_SCREENSHOT'
+      - name: Build AppImage
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/linux/DepthSnap
+          APPDIR=dist/linux/DepthSnap.AppDir
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR"
+          cp -a "$APP/." "$APPDIR/"
+          cat > "$APPDIR/AppRun" <<'EOT'
+          #!/bin/sh
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$HERE/lib:$LD_LIBRARY_PATH"
+          exec "$HERE/DepthSnap" "$@"
+          EOT
+          chmod +x "$APPDIR/AppRun"
+          cat > "$APPDIR/depthsnap.desktop" <<'EOT'
+          [Desktop Entry]
+          Type=Application
+          Name=DepthSnap
+          Comment=Local 2D to 3D conversion
+          Exec=DepthSnap
+          Icon=depthsnap
+          Terminal=false
+          Categories=AudioVideo;Video;
+          EOT
+          cp assets/depthsnap.svg "$APPDIR/depthsnap.svg"
+          mkdir -p stage/appimagetool
+          curl -fsSL --retry 3 --max-time 180 -o stage/appimagetool.AppImage https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x stage/appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./stage/appimagetool.AppImage --no-appstream "$APPDIR" "dist/linux/DepthSnap-0.1.0-alpha-linux-x64.AppImage"
+          ls -lh dist/linux/DepthSnap-0.1.0-alpha-linux-x64.AppImage
+      - name: Offline AppImage GUI smoke
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APPIMAGE="$PWD/dist/linux/DepthSnap-0.1.0-alpha-linux-x64.AppImage"
+          mkdir -p out-appimage
+          rm -rf /tmp/dnsp-appimage-ui-data
+          set +e
+          timeout 40 xvfb-run -a -s "-screen 0 1320x860x24" env APPIMAGE_EXTRACT_AND_RUN=1 DEPTHSNAP_QA_SCREEN=home DEPTHSNAP_QA_TO="$PWD/out-appimage/ui-home.png" DEPTHSNAP_QA_DELAY_MS=3000 DEPTHSNAP_DATA_DIR=/tmp/dnsp-appimage-ui-data DEPTHSNAP_CURL=/nonexistent "$APPIMAGE" > out-appimage/ui.log 2>&1
+          code=$?
+          echo "APPIMAGE_UI_EXIT=$code"
+          tail -8 out-appimage/ui.log || true
+          ls -lh out-appimage/ui-home.png 2>/dev/null || echo NO_APPIMAGE_SCREENSHOT
+          exit $code
+      - name: Upload Linux package artifacts
+        if: env.ENV_NAME == 'prod'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DepthSnap-linux-x64
+          path: |
+            dist/linux/DepthSnap-0.1.0-alpha-linux-x64.tar.gz
+            dist/linux/DepthSnap-0.1.0-alpha-linux-x64.deb
+            dist/linux/DepthSnap-0.1.0-alpha-linux-x64.AppImage
+            out-linux/
+            out-appimage/
+          if-no-files-found: error
+
+
+  desktop-windows:
+    if: ${{ (github.event.client_payload.site || github.event.inputs.site) == 'desktop-app' }}
+    env:
+      ENV_NAME: ${{ github.event.client_payload.env || github.event.inputs.env || 'preview' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.DESKTOP_REPO }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Preview checks
+        if: env.ENV_NAME != 'prod'
+        run: cargo fmt --all -- --check && cargo test --color never
+      - name: Build release GUI and CLI
+        if: env.ENV_NAME == 'prod'
+        run: cargo build --release --bin depthsnap-desktop --example real_convert --color never
+      - name: Download ONNX Runtime DirectML, DirectML runtime and static ffmpeg/ffprobe
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage/ort stage/dml stage/bin
+          curl -fsSL --http1.1 --retry 3 --max-time 300 -o stage/ort-dml.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w stage/ort-dml.zip)' -DestinationPath '$(cygpath -w stage/ort)'"
+          curl -fsSL --http1.1 --retry 3 --max-time 300 -o stage/directml.zip https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w stage/directml.zip)' -DestinationPath '$(cygpath -w stage/dml)'"
+          curl -fsSL --retry 3 --max-time 300 -o stage/ffmpeg.gz https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz
+          gzip -dc stage/ffmpeg.gz > stage/bin/ffmpeg.exe
+          curl -fsSL --retry 3 --max-time 300 -o stage/ffprobe.gz https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-win32-x64.gz
+          gzip -dc stage/ffprobe.gz > stage/bin/ffprobe.exe
+          ls -lh stage/bin stage/ort/runtimes/win-x64/native stage/dml/bin/x64-win | head -20
+      - name: Stage self-contained Windows app
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/windows/DepthSnap
+          rm -rf dist/windows
+          mkdir -p "$APP/models"
+          cp target/release/depthsnap-desktop.exe "$APP/DepthSnap.exe"
+          cp target/release/examples/real_convert.exe "$APP/real_convert.exe"
+          cp stage/ort/runtimes/win-x64/native/onnxruntime.dll "$APP/onnxruntime.dll"
+          cp stage/ort/runtimes/win-x64/native/onnxruntime_providers_shared.dll "$APP/onnxruntime_providers_shared.dll"
+          cp stage/dml/bin/x64-win/DirectML.dll "$APP/DirectML.dll"
+          for name in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
+            if [ -f "/c/Windows/System32/$name" ]; then cp "/c/Windows/System32/$name" "$APP/$name"; fi
+          done
+          cp stage/bin/ffmpeg.exe "$APP/ffmpeg.exe"
+          cp stage/bin/ffprobe.exe "$APP/ffprobe.exe"
+          cp assets/depth_640x352.onnx "$APP/models/depth_640x352.onnx"
+          ls -lh "$APP" "$APP/models"
+      - name: Offline packaged CLI + GUI smoke test
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/windows/DepthSnap
+          mkdir -p out-windows
+          rm -rf /tmp/dnsp-win-pkg-data
+          RUNPATH="/c/Windows/System32:/c/Windows"
+          PATH="$RUNPATH" DEPTHSNAP_DATA_DIR="$(cygpath -w /tmp/dnsp-win-pkg-data)" DEPTHSNAP_CURL="/nonexistent/curl" "$APP/real_convert.exe" fixtures/sample-photo.png out-windows/photo_SBS.png sbs 720 3 photo > out-windows/photo.log 2>&1
+          PATH="$RUNPATH" DEPTHSNAP_DATA_DIR="$(cygpath -w /tmp/dnsp-win-pkg-data)" DEPTHSNAP_CURL="/nonexistent/curl" "$APP/real_convert.exe" fixtures/sample-av-1s.mp4 out-windows/video_SBS.mp4 sbs 540 3 > out-windows/video.log 2>&1
+          grep -h '^DONE' out-windows/photo.log out-windows/video.log
+          if [ -e /tmp/dnsp-win-pkg-data ]; then echo 'APP_DATA_CREATED'; find /tmp/dnsp-win-pkg-data -maxdepth 2 -ls; else echo 'NO_APP_DATA_DOWNLOADS'; fi
+          "$APP/ffprobe.exe" -v error -show_entries stream=codec_type,codec_name,width,height -of compact out-windows/video_SBS.mp4 | tee out-windows/ffprobe.log
+          set +e
+          rm -f out-windows/ui-home.png out-windows/ui-photo.png
+          PATH="$RUNPATH" DEPTHSNAP_QA_TO="out-windows/ui-home.png" DEPTHSNAP_QA_DELAY_MS=3000 DEPTHSNAP_QA_SCREEN=home DEPTHSNAP_DATA_DIR="$(cygpath -w /tmp/dnsp-win-ui-data)" DEPTHSNAP_CURL="/nonexistent/curl" "$APP/DepthSnap.exe" > out-windows/ui.log 2>&1
+          echo "GUI_SMOKE_EXIT=$?"
+          tail -8 out-windows/ui.log || true
+          ls -lh out-windows/ui-home.png 2>/dev/null || echo 'NO_GUI_SCREENSHOT'
+          PATH="$RUNPATH" DEPTHSNAP_QA_TO="out-windows/ui-photo.png" DEPTHSNAP_QA_DELAY_MS=12000 DEPTHSNAP_QA_AUTOSTART=photo DEPTHSNAP_QA_INPUT="fixtures/sample-photo.png" DEPTHSNAP_DATA_DIR="$(cygpath -w /tmp/dnsp-win-photo-ui-data)" DEPTHSNAP_CURL="/nonexistent/curl" "$APP/DepthSnap.exe" > out-windows/ui-photo.log 2>&1
+          echo "GUI_PHOTO_EXIT=$?"
+          tail -8 out-windows/ui-photo.log || true
+          ls -lh out-windows/ui-photo.png 2>/dev/null || echo 'NO_GUI_PHOTO_SCREENSHOT'
+      - name: Create portable zip and Inno Setup installer
+        if: env.ENV_NAME == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          powershell.exe -NoProfile -Command "Compress-Archive -Force -Path '$(cygpath -w dist/windows/DepthSnap)' -DestinationPath '$(cygpath -w dist/windows/DepthSnap-0.1.0-alpha-win-x64.zip)'"
+          if [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            powershell.exe -NoProfile -Command "choco install innosetup -y --no-progress"
+          fi
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" scripts/windows_installer.iss
+          ls -lh dist/windows
+      - name: Upload Windows package artifacts
+        if: env.ENV_NAME == 'prod'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DepthSnap-win-x64
+          path: |
+            dist/windows/DepthSnap-0.1.0-alpha-win-x64.zip
+            dist/windows/DepthSnap-0.1.0-alpha-win-x64-setup.exe
+            out-windows/
+          if-no-files-found: error
